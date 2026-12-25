@@ -1,0 +1,22 @@
+# Only what the Dockerfile builds from: no data, settings or history can slip
+# into an image.
+*
+!backend/alembic.ini
+!backend/alembic
+!backend/app
+!backend/pyproject.toml
+!backend/uv.lock
+!frontend/index.html
+!frontend/licences.ts
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/public
+!frontend/src
+!frontend/tsconfig*.json
+!frontend/vite.config.ts
+**/__pycache__
+**/*.test.ts
+**/*.test.tsx
+**/.DS_Store
+# macOS resource forks contain null bytes and break Alembic's loader.
+**/._*

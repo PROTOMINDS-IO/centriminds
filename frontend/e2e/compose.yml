@@ -1,0 +1,43 @@
+# The browser tests (`make check-browsers`): the app in its container, as
+# `make up` starts it, but on an empty volume of its own and out of reach from
+# outside, and beside it the browsers in Playwright's image. Both are gone
+# afterwards. The browsers open http://centriminds:3000, which is no secure page to
+# them, like the app's address in a network without HTTPS.
+name: centriminds-browsers
+
+services:
+  centriminds:
+    extends:
+      file: ../../docker-compose.yml
+      service: centriminds
+    container_name: !reset null
+    env_file: !reset []
+    ports: !reset []
+    volumes: !reset []
+    restart: 'no'
+    environment:
+      # Every process that runs tests signs up an account.
+      ALLOW_REGISTRATION: 'true'
+      AUTH_ATTEMPTS_PER_MINUTE: '1000'
+
+  tests:
+    # The version that @playwright/test has in package-lock.json (Makefile).
+    image: mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION:?set by the Makefile}-noble
+    depends_on:
+      centriminds:
+        condition: service_healthy
+    init: true
+    ipc: host
+    working_dir: /web
+    environment:
+      BASE_URL: http://centriminds:3000
+      CI:
+    volumes:
+      - ..:/web
+      # An install of its own, so that none for another system gets in its way.
+      - /web/node_modules
+    entrypoint:
+      - sh
+      - -c
+      - npm ci --no-audit --no-fund --ignore-scripts --silent && exec npx playwright test -c e2e "$$@"
+      - sh

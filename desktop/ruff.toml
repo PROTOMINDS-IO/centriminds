@@ -1,0 +1,5 @@
+# The backend's rules, for the scripts in this folder.
+extend = "../backend/pyproject.toml"
+
+[lint.per-file-ignores]
+"smoke_test.py" = ["S310", "S603"] # it starts what it is given, and talks to it

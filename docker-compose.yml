@@ -1,0 +1,55 @@
+# CentriMinds on http://localhost:3000, built from this checkout (`make up`).
+# It needs no settings; an .env file next to this one can change them
+# (.env.example). docs/self-hosting.md has what a server needs.
+services:
+  centriminds:
+    build: .
+    image: centriminds:dev
+    container_name: centriminds
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "${LISTEN:-127.0.0.1:3000}:3000"
+    volumes:
+      - centriminds_data:/data
+    # It writes to its volume and to /tmp (uploads on their way in), and needs
+    # no privileges.
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  # `make dev`: the Vite dev server with hot reload on http://localhost:5173,
+  # forwarding /api to the app above. Only with --profile dev, so `make up`
+  # and CI leave it out. node_modules is a volume of its own, so neither a
+  # macOS install nor the checks' install in frontend/ can end up in the
+  # container; npm ci runs again whenever package-lock.json has changed.
+  vite:
+    profiles: [dev]
+    image: node:24-alpine
+    container_name: centriminds-vite
+    init: true
+    working_dir: /app
+    volumes:
+      - ./frontend:/app
+      - vite_node_modules:/app/node_modules
+    environment:
+      API_PROXY_TARGET: http://centriminds:3000
+    command:
+      - sh
+      - -c
+      - >-
+        cmp -s package-lock.json node_modules/.installed-lock
+        || { npm ci --no-audit --no-fund && cp package-lock.json node_modules/.installed-lock; }
+        && exec npx vite --host 0.0.0.0
+    ports:
+      - "127.0.0.1:5173:5173"
+    depends_on:
+      centriminds:
+        condition: service_healthy
+
+volumes:
+  centriminds_data:
+  vite_node_modules:

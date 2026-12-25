@@ -1,0 +1,4 @@
+# The same line ends on every system. Git for Windows would turn them into
+# CRLF, and the checks and scripts, which run in Linux containers, trip over
+# that.
+* text=auto eol=lf

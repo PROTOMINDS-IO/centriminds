@@ -1,0 +1,203 @@
+name: Release
+
+# Everything people run without a checkout: the downloads (desktop/) and the
+# Docker image. Started by hand (Actions, "Release", "Run workflow"), it builds
+# the version that main has, tries the downloads on machines that did not build
+# them, and publishes the lot (CONTRIBUTING.md, "Releases"). A pull request that
+# touches the build or the backend gets all of it but the publishing: nothing
+# else runs the backend on Windows and macOS.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - Dockerfile
+      - desktop/**
+      - backend/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  web:
+    name: Web app
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The version, which is new and in the changelog
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' backend/app/__init__.py)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            if [ "$GITHUB_REF" != refs/heads/main ]; then
+              echo "::error::Releases are made from main."; exit 1
+            elif gh release view "v$version" > /dev/null 2>&1; then
+              echo "::error::$version is released already; raise the version first."; exit 1
+            elif ! grep -q "^## $version\$" CHANGELOG.md; then
+              echo "::error::CHANGELOG.md has no section for $version."; exit 1
+            fi
+          fi
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: frontend
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web
+          path: frontend/dist
+
+  build:
+    name: Build ${{ matrix.download }}
+    needs: web
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { download: windows-x64, runner: windows-2025 }
+          - { download: macos-arm64, runner: macos-15 }
+          - { download: macos-x64, runner: macos-15-intel }
+          # An old Linux (2019), as programs run on newer systems than the one
+          # that built them, but not on older ones.
+          - { download: linux-x64, runner: ubuntu-24.04, container: 'almalinux:8' }
+          - { download: linux-arm64, runner: ubuntu-24.04-arm, container: 'almalinux:8' }
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    steps:
+      - name: What PyInstaller needs on Linux
+        if: matrix.container
+        run: dnf install -y -q binutils
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web
+          path: frontend/dist
+      # uv in step with the Dockerfile and the Makefile.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.12.22'
+          python-version: '3.14'
+          enable-cache: false
+      - run: uv run --project backend --frozen --no-default-groups --group desktop python desktop/build.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: centriminds-${{ matrix.download }}
+          path: desktop/dist/centriminds-${{ matrix.download }}.*
+          if-no-files-found: error
+          compression-level: 0
+
+  try:
+    name: Try ${{ matrix.download }} on ${{ matrix.runner }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { download: windows-x64, runner: windows-2022, program: CentriMinds.exe }
+          - { download: macos-arm64, runner: macos-26, program: centriminds }
+          - { download: macos-x64, runner: macos-26-intel, program: centriminds }
+          - { download: linux-x64, runner: ubuntu-22.04, program: centriminds }
+          - { download: linux-arm64, runner: ubuntu-24.04-arm, program: centriminds }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: centriminds-${{ matrix.download }}
+      - name: Unpack it
+        run: |
+          case ${{ matrix.download }} in
+            windows-*) python -m zipfile -e centriminds-*.zip . ;;
+            *) tar xzf centriminds-*.tar.gz ;;
+          esac
+      - name: Use it
+        run: |
+          python=$(command -v python3 || command -v python)
+          "$python" desktop/smoke_test.py "centriminds/${{ matrix.program }}"
+
+  release:
+    name: Publish the downloads
+    if: github.event_name == 'workflow_dispatch'
+    needs: [web, try]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the release and its tag
+      id-token: write # who built it, signed (attestations)
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: centriminds-*
+          path: downloads
+          merge-multiple: true
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: downloads/*
+      - name: The release, with its part of the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.web.outputs.version }}
+        # A release page breaks the text wherever the file does. So the lines of
+        # a paragraph are joined: all but those that end it or start a list item.
+        run: |
+          (cd downloads && sha256sum -- * > ../SHA256SUMS)
+          awk -v v="$VERSION" '/^## /{ on = ($2 == v); next } on' CHANGELOG.md |
+            perl -0pe 's/\A\s+//; s/(?<!\n)\n(?!\z|\n| *[-*] ) */ /g' > notes.md
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "CentriMinds $VERSION" \
+            --notes-file notes.md downloads/* SHA256SUMS
+
+  # On its own, so that trouble with the registry does not hold back the
+  # downloads, and can be tried again without them.
+  image:
+    name: Docker image
+    needs: [web, try]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/protominds-io/centriminds
+      VERSION: ${{ needs.web.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Emulate ARM, and a builder for several platforms
+        run: |
+          docker run --privileged --rm tonistiigi/binfmt:latest@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64
+          docker buildx create --use
+      - name: Build it for PCs and for ARM
+        run: docker buildx build --platform linux/amd64,linux/arm64 .
+      - name: Push it
+        if: github.event_name == 'workflow_dispatch'
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          docker buildx build --push --platform linux/amd64,linux/arm64 \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$IMAGE:$VERSION" --tag "$IMAGE:${VERSION%.*}" --tag "$IMAGE:latest" \
+            --metadata-file image.json .
+          echo "digest=$(jq -r '."containerimage.digest"' image.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
